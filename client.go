@@ -2,6 +2,7 @@ package erede
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,10 +18,15 @@ var (
 	lock = sync.Mutex{}
 )
 
+var defaultHTTPClient = &http.Client{}
+
 type ERedeClient struct {
 	headers map[string]string
 	Config  Config
 	log     hclog.Logger
+	ctx     context.Context
+	// HTTPClient sends the calls; nil means a plain client with no timeout.
+	HTTPClient *http.Client
 }
 
 func NewClient(config Config, log hclog.Logger) *ERedeClient {
@@ -29,6 +35,27 @@ func NewClient(config Config, log hclog.Logger) *ERedeClient {
 		log:    log,
 	}
 	return c
+}
+
+// SetContext binds the client to the request it serves: its calls carry the context's values, so
+// a tracing HTTPClient can log them under its trace id. They never carry its cancellation: a call already
+// sent to the acquirer is not abandoned because the caller went away.
+func (c *ERedeClient) SetContext(ctx context.Context) {
+	c.ctx = ctx
+}
+
+func (c *ERedeClient) requestContext() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(c.ctx)
+}
+
+func (c *ERedeClient) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return defaultHTTPClient
 }
 
 func (c *ERedeClient) Delete(url string) *Response {
@@ -83,19 +110,18 @@ func (c *ERedeClient) Send(method, url string, data any) *Response {
 
 	c.initNewRequest(hasBody)
 
-	req, err := http.NewRequest(method, url, body)
+	req, err := http.NewRequestWithContext(c.requestContext(), method, url, body)
 	if err != nil {
 		return &Response{Error: err}
 	}
 	c.setHeaders(req)
 
-	httpClient := &http.Client{}
-	res, err := httpClient.Do(req)
+	res, err := c.httpClient().Do(req)
 	if err != nil {
+		// No response arrived (transport failure or timeout): Code stays 0.
 		c.log.Debug(fmt.Sprintf("error do: %s", err.Error()))
 		return &Response{
 			Error: err,
-			Code:  res.StatusCode,
 		}
 	}
 	defer res.Body.Close()
